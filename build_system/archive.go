@@ -9,6 +9,19 @@ import (
 	"path/filepath"
 )
 
+var volatilePaths = map[string]bool{
+	"usr/share/info/dir":     true,
+	"usr/share/info/dir.old": true,
+	"etc/ld.so.cache":        true,
+	"etc/mtab":               true,
+	"var/log/lastlog":        true,
+	"etc/.pwd.lock":          true,
+	"etc/gshadow-":           true,
+	"etc/group-":             true,
+	"etc/shadow-":            true,
+	"etc/passwd-":            true,
+}
+
 // metadata.toml is written at the archive root; every other entry is
 // prefixed with "payload/". Compression is delegated to xz(-9e -T0).
 func BuildArchive(pkgdir, outPath string) error {
@@ -110,25 +123,31 @@ func writeArchive(tw *tar.Writer, pkgdir string) error {
 	if err != nil {
 		return err
 	}
-	
+
 	sort.Strings(paths)
 	for _, path := range paths {
 		info, err := os.Lstat(path)
 		if err != nil {
 			return err
 		}
-		
+
 		rel, err := filepath.Rel(pkgdir, path)
 		if err != nil {
 			return err
 		}
-		
-		arcname := "payload/" + filepath.ToSlash(rel)
+
+		relSlash := filepath.ToSlash(rel)
+		if volatilePaths[relSlash] {
+			fmt.Fprintf(os.Stderr, "[mcx-build INFO]: skipping volatile path %q\n", relSlash)
+			continue
+		}
+
+		arcname := "payload/" + relSlash
 		if err := writeTarEntry(tw, path, arcname, info); err != nil {
 			return err
 		}
 	}
-	
+
 	return nil
 }
 
