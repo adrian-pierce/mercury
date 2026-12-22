@@ -88,8 +88,11 @@ func RunBuild(scriptPath string, keepPkgDir bool) error {
 		return fmt.Errorf("[mcx-build ERROR]: Hashing output — %w", err)
 	}
 
-	fmt.Printf("≡ Build finished")
+	fmt.Printf("\n\n≡ Build finished\n")
 	fmt.Printf("  %s  %s\n", sha, outPath)
-	fmt.Printf("  PKGDIR saved at '%s'", pkgDirPath)
+
+	if keepPkgDir {
+		fmt.Printf("  PKGDIR saved at '%s'", pkgDirPath)
+	}
 	return nil
 }
