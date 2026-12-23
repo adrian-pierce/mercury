@@ -11,8 +11,7 @@ cd "attr-2.6.0"
 
 CFLAGS="-O2" ./configure \
     --prefix=/usr \
-    --disable-static \
-    --disable-nls
+    --disable-static
 
 make -j"$(nproc)"
 make DESTDIR="$PKGDIR" install

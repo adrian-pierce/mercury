@@ -11,8 +11,7 @@ cd "acl-2.4.0"
 
 CFLAGS="-O2" FORCE_UNSAFE_CONFIGURE=1 ./configure \
     --prefix=/usr \
-    --disable-static \
-    --disable-nls
+    --disable-static
 
 make -j"$(nproc)"
 make DESTDIR="$PKGDIR" install
