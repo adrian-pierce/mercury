@@ -12,7 +12,7 @@ cd "glibc-2.44"
 mkdir "build"
 cd "build"
 
-CFLAGS="-O2 -D_FORTIFY_SOURCE=3" CXXFLAGS="-O2 -D_FORTIFY_SOURCE=3" ../configure \
+CFLAGS="-O2" CXXFLAGS="-O2" ../configure \
     --prefix=/usr \
     --disable-werror \
     --disable-nscd \
