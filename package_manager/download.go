@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,11 +12,15 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
+	"time"
 )
 
 const (
 	defaultDownloadConnections = 6
 	maxDownloadConnections     = 16
+	maxArchiveDownloadSize     = int64(8 << 30)
+	defaultDownloadTimeout     = 30 * time.Minute
 )
 
 func (repo *Repository) downloadConnections() int {
@@ -32,6 +37,53 @@ func (repo *Repository) downloadConnections() int {
 	return connections
 }
 
+func (repo *Repository) httpClient() *http.Client {
+	if repo.Client != nil {
+		return repo.Client
+	}
+	return &http.Client{Timeout: defaultDownloadTimeout}
+}
+
+// copyResponseBody enforces both the declared and actual byte limits. When
+// expected is nonnegative, the response body must contain exactly that many
+// bytes; a known Content-Length must agree with it.
+func copyResponseBody(response *http.Response, destination io.Writer, expected int64) (int64, error) {
+	if response.ContentLength < -1 {
+		return 0, fmt.Errorf("invalid Content-Length %d", response.ContentLength)
+	}
+	if response.ContentLength > maxArchiveDownloadSize {
+		return 0, fmt.Errorf("Content-Length %d exceeds archive limit %d", response.ContentLength, maxArchiveDownloadSize)
+	}
+	if expected < 0 {
+		expected = response.ContentLength
+	}
+	if expected > maxArchiveDownloadSize {
+		return 0, fmt.Errorf("response size %d exceeds archive limit %d", expected, maxArchiveDownloadSize)
+	}
+	if expected >= 0 && response.ContentLength >= 0 && response.ContentLength != expected {
+		return 0, fmt.Errorf("Content-Length %d does not match expected size %d", response.ContentLength, expected)
+	}
+
+	limit := maxArchiveDownloadSize + 1
+	if expected >= 0 && expected < maxArchiveDownloadSize {
+		limit = expected + 1
+	}
+	written, err := io.Copy(destination, io.LimitReader(response.Body, limit))
+	if err != nil {
+		return written, err
+	}
+	if written > maxArchiveDownloadSize {
+		return written, fmt.Errorf("response exceeds archive limit %d", maxArchiveDownloadSize)
+	}
+	if expected >= 0 && written != expected {
+		return written, fmt.Errorf("received %d bytes, want %d", written, expected)
+	}
+	if response.ContentLength >= 0 && written != response.ContentLength {
+		return written, fmt.Errorf("received %d bytes, Content-Length declares %d", written, response.ContentLength)
+	}
+	return written, nil
+}
+
 // downloadToFile uses parallel HTTP ranges when the server supports them. A
 // server that answers the range probe with 200 OK is already sending the whole
 // file, so that response is consumed directly instead of downloaded again.
@@ -43,7 +95,7 @@ func (repo *Repository) downloadToFile(requestURL string, destination *os.File) 
 			return err
 		}
 		defer response.Body.Close()
-		_, err = io.Copy(destination, response.Body)
+		_, err = copyResponseBody(response, destination, response.ContentLength)
 		return err
 	}
 
@@ -53,7 +105,7 @@ func (repo *Repository) downloadToFile(requestURL string, destination *os.File) 
 	}
 	if response.StatusCode == http.StatusOK {
 		defer response.Body.Close()
-		_, err := io.Copy(destination, response.Body)
+		_, err := copyResponseBody(response, destination, response.ContentLength)
 		return err
 	}
 	if response.StatusCode != http.StatusPartialContent {
@@ -61,15 +113,152 @@ func (repo *Repository) downloadToFile(requestURL string, destination *os.File) 
 		return fmt.Errorf("range probe returned unexpected HTTP status %s", response.Status)
 	}
 
-	probe, err := parseContentRange(response.Header.Get("Content-Range"))
-	response.Body.Close()
-	if err != nil {
-		return fmt.Errorf("invalid range probe response: %w", err)
+	probe, parseErr := parseContentRange(response.Header.Get("Content-Range"))
+	if parseErr != nil {
+		response.Body.Close()
+		return fmt.Errorf("invalid range probe response: %w", parseErr)
 	}
 	if probe.start != 0 || probe.end != 0 {
+		response.Body.Close()
 		return fmt.Errorf("invalid range probe response: got bytes %d-%d, want bytes 0-0", probe.start, probe.end)
 	}
+	_, copyErr := copyResponseBody(response, io.Discard, 1)
+	closeErr := response.Body.Close()
+	if copyErr != nil {
+		return fmt.Errorf("invalid range probe body: %w", copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close range probe body: %w", closeErr)
+	}
 	return repo.downloadRanges(context.Background(), requestURL, destination, probe.total, connections)
+}
+
+type cachedDownload struct {
+	info os.FileInfo
+	hash string
+}
+
+func hashRootRegularFile(root *os.Root, name string) (string, os.FileInfo, error) {
+	info, err := root.Lstat(name)
+	if err != nil {
+		return "", nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return "", nil, fmt.Errorf("cache destination %q is not a regular non-symlink file", name)
+	}
+	file, err := root.Open(name)
+	if err != nil {
+		return "", nil, err
+	}
+	openedInfo, err := file.Stat()
+	if err != nil {
+		file.Close()
+		return "", nil, err
+	}
+	if !openedInfo.Mode().IsRegular() || !os.SameFile(info, openedInfo) {
+		file.Close()
+		return "", nil, fmt.Errorf("cache destination %q changed while opening", name)
+	}
+	digest, hashErr := hashOpenFile(file)
+	closeErr := file.Close()
+	if hashErr != nil {
+		return "", nil, hashErr
+	}
+	if closeErr != nil {
+		return "", nil, closeErr
+	}
+	return digest, openedInfo, nil
+}
+
+// linkNoReplace publishes tempName only if destinationName does not exist.
+func linkNoReplace(root *os.Root, tempName, destinationName string) (bool, error) {
+	err := root.Link(tempName, destinationName)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST) {
+		return false, nil
+	}
+	return false, err
+}
+
+// publishVerifiedDownload never renames over a destination. An originally
+// mismatched cache file is removed only after its replacement has been fully
+// downloaded, hashed, synced, and closed, and only if it is still the same file.
+func publishVerifiedDownload(root *os.Root, tempName, destinationName, expectedHash string, previous *cachedDownload) error {
+	for attempt := 0; attempt < 2; attempt++ {
+		linked, err := linkNoReplace(root, tempName, destinationName)
+		if err != nil {
+			return err
+		}
+		if linked {
+			if err := root.Remove(tempName); err != nil {
+				return err
+			}
+			return syncRootDir(root, ".")
+		}
+
+		actualHash, currentInfo, err := hashRootRegularFile(root, destinationName)
+		if os.IsNotExist(err) && attempt == 0 {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect concurrently created cache destination: %w", err)
+		}
+		if actualHash == expectedHash {
+			return nil
+		}
+
+		canReplaceOriginal := attempt == 0 && previous != nil && previous.info != nil && previous.hash != expectedHash && previous.hash == actualHash && os.SameFile(previous.info, currentInfo)
+		if !canReplaceOriginal {
+			return fmt.Errorf("cache destination %q was created or changed concurrently; refusing to overwrite it", destinationName)
+		}
+		if err := root.Remove(destinationName); err != nil {
+			return fmt.Errorf("remove verified stale cache destination: %w", err)
+		}
+	}
+	return fmt.Errorf("cache destination %q changed concurrently during publication", destinationName)
+}
+
+// inspectDownloaded reopens the confined cache object and verifies its hash
+// before parsing metadata. Callers must not inspect a downloaded archive through
+// an unchecked host path, which could have been replaced after publication.
+func (repo *Repository) inspectDownloaded(pkg RepositoryPackage) (*Metadata, error) {
+	var metadata *Metadata
+	err := repo.withCacheRoot(func(root *os.Root) error {
+		name := pkg.AssetName()
+		file, err := root.Open(name)
+		if err != nil {
+			return err
+		}
+		info, statErr := file.Stat()
+		if statErr != nil {
+			file.Close()
+			return statErr
+		}
+		if !info.Mode().IsRegular() {
+			file.Close()
+			return fmt.Errorf("cached archive %q is not a regular file", name)
+		}
+		actual, hashErr := hashOpenFile(file)
+		if hashErr == nil && actual != strings.ToLower(pkg.SHA256) {
+			hashErr = fmt.Errorf("cached archive %q: SHA-256 mismatch", name)
+		}
+		var scan *scannedArchive
+		if hashErr == nil {
+			scan, hashErr = scanArchiveFile(file)
+		}
+		closeErr := file.Close()
+		if hashErr != nil || closeErr != nil {
+			return errorsJoin(hashErr, closeErr)
+		}
+		metadata = scan.metadata
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return metadata, nil
 }
 
 func (repo *Repository) Download(pkg RepositoryPackage) (string, error) {
@@ -78,51 +267,59 @@ func (repo *Repository) Download(pkg RepositoryPackage) (string, error) {
 	}
 	pkg.SHA256 = strings.ToLower(pkg.SHA256)
 	destination := filepath.Join(repo.CacheDir, pkg.AssetName())
+	var result string
+	err := repo.withCacheRoot(func(root *os.Root) error {
+		var err error
+		result, err = repo.downloadInRoot(root, pkg, destination)
+		return err
+	})
+	return result, err
+}
 
-	actual, err := hashFile(destination)
+func (repo *Repository) downloadInRoot(root *os.Root, pkg RepositoryPackage, destination string) (string, error) {
+	destinationName := pkg.AssetName()
+	actual, info, err := hashRootRegularFile(root, destinationName)
+	var previous *cachedDownload
 	if err == nil {
 		if actual == pkg.SHA256 {
 			return destination, nil
 		}
-		if err := os.Remove(destination); err != nil {
-			return "", fmt.Errorf("remove invalid cached package: %w", err)
-		}
+		previous = &cachedDownload{info: info, hash: actual}
 	} else if !os.IsNotExist(err) {
 		return "", err
 	}
 
-	if err := os.MkdirAll(repo.CacheDir, 0755); err != nil {
-		return "", err
-	}
-	temporary, err := os.CreateTemp(repo.CacheDir, ".download-*")
+	temporary, temporaryName, err := openRootTemp(root, ".", "download")
 	if err != nil {
 		return "", err
 	}
-	temporaryPath := temporary.Name()
 	defer func() {
 		temporary.Close()
-		os.Remove(temporaryPath)
+		_ = root.Remove(temporaryName)
 	}()
 
 	assetURL := strings.TrimRight(repo.AssetBaseURL, "/") + "/" + url.PathEscape(pkg.AssetName())
 	if err := repo.downloadToFile(assetURL, temporary); err != nil {
-		return "", fmt.Errorf("download %s: %w", pkg.FullName(), err)
+		return "", fmt.Errorf("download %q: %w", pkg.FullName(), err)
 	}
-	if err := temporary.Close(); err != nil {
-		return "", fmt.Errorf("download %s: %w", pkg.FullName(), err)
-	}
-	actual, err = hashFile(temporaryPath)
+	actual, err = hashOpenFile(temporary)
 	if err != nil {
-		return "", fmt.Errorf("verify %s: %w", pkg.FullName(), err)
+		return "", fmt.Errorf("verify %q: %w", pkg.FullName(), err)
 	}
 	if actual != pkg.SHA256 {
-		return "", fmt.Errorf("SHA-256 mismatch for %s: expected %s, got %s", pkg.AssetName(), pkg.SHA256, actual)
+		return "", fmt.Errorf("archive %q: SHA-256 mismatch: expected %s, got %s", pkg.AssetName(), pkg.SHA256, actual)
 	}
-	if err := os.Chmod(temporaryPath, 0644); err != nil {
+	if err := temporary.Chmod(0644); err != nil {
 		return "", err
 	}
-	if err := os.Rename(temporaryPath, destination); err != nil {
-		return "", fmt.Errorf("cache %s: %w", pkg.AssetName(), err)
+	if err := temporary.Sync(); err != nil {
+		return "", err
+	}
+	if err := temporary.Close(); err != nil {
+		return "", fmt.Errorf("download %q: %w", pkg.FullName(), err)
+	}
+	if err := publishVerifiedDownload(root, temporaryName, destinationName, pkg.SHA256, previous); err != nil {
+		return "", fmt.Errorf("cache %q: %w", pkg.AssetName(), err)
 	}
 	return destination, nil
 }
@@ -136,11 +333,7 @@ func (repo *Repository) get(requestURL string) (*http.Response, error) {
 		return nil, err
 	}
 	request.Header.Set("User-Agent", "mcx")
-	client := repo.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	response, err := client.Do(request)
+	response, err := repo.httpClient().Do(request)
 	if err != nil {
 		return nil, err
 	}
@@ -157,7 +350,7 @@ type downloadRange struct {
 }
 
 func (repo *Repository) downloadRanges(ctx context.Context, requestURL string, destination *os.File, total int64, connections int) error {
-	if total < 1 {
+	if total < 1 || total > maxArchiveDownloadSize {
 		return fmt.Errorf("invalid download size %d", total)
 	}
 	if err := destination.Truncate(total); err != nil {
@@ -168,21 +361,21 @@ func (repo *Repository) downloadRanges(ctx context.Context, requestURL string, d
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	errors := make(chan error, len(ranges))
+	errorChannel := make(chan error, len(ranges))
 	var workers sync.WaitGroup
 	for _, byteRange := range ranges {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			if err := repo.downloadRange(ctx, requestURL, destination, byteRange, total); err != nil {
-				errors <- fmt.Errorf("download bytes %d-%d: %w", byteRange.start, byteRange.end, err)
+				errorChannel <- fmt.Errorf("download bytes %d-%d: %w", byteRange.start, byteRange.end, err)
 				cancel()
 			}
 		}()
 	}
 	workers.Wait()
-	close(errors)
-	for err := range errors {
+	close(errorChannel)
+	for err := range errorChannel {
 		return err
 	}
 	return nil
@@ -208,14 +401,8 @@ func (repo *Repository) downloadRange(ctx context.Context, requestURL string, de
 
 	expected := byteRange.end - byteRange.start + 1
 	writer := &downloadOffsetWriter{file: destination, offset: byteRange.start}
-	written, copyErr := io.Copy(writer, io.LimitReader(response.Body, expected+1))
-	if copyErr != nil {
-		return copyErr
-	}
-	if written != expected {
-		return fmt.Errorf("received %d bytes, want %d", written, expected)
-	}
-	return nil
+	_, err = copyResponseBody(response, writer, expected)
+	return err
 }
 
 func (repo *Repository) getRange(ctx context.Context, requestURL string, byteRange downloadRange) (*http.Response, error) {
@@ -230,11 +417,7 @@ func (repo *Repository) getRange(ctx context.Context, requestURL string, byteRan
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", byteRange.start, byteRange.end))
 
-	client := repo.Client
-	if client == nil {
-		client = http.DefaultClient
-	}
-	response, err := client.Do(request)
+	response, err := repo.httpClient().Do(request)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +451,7 @@ func parseContentRange(value string) (contentRange, error) {
 	start, startErr := strconv.ParseInt(startValue, 10, 64)
 	end, endErr := strconv.ParseInt(endValue, 10, 64)
 	total, totalErr := strconv.ParseInt(totalValue, 10, 64)
-	if startErr != nil || endErr != nil || totalErr != nil || start < 0 || end < start || total <= end {
+	if startErr != nil || endErr != nil || totalErr != nil || start < 0 || end < start || total <= end || total > maxArchiveDownloadSize {
 		return contentRange{}, fmt.Errorf("invalid Content-Range %q", value)
 	}
 	return contentRange{start: start, end: end, total: total}, nil

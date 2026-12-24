@@ -12,40 +12,74 @@ func managerFromArguments(arguments []string) (*Manager, []string, error) {
 	if err != nil {
 		return nil, nil, err
 	}
+
 	root := os.Getenv("MCX_ROOT")
-	storeRoot := os.Getenv("MCX_STORE")
+	rootConfigured := root != ""
 	if rootOverride != "" {
-		root = rootOverride
-		storeRoot, err = storeRootForRoot(root, storeRoot)
-		if err != nil {
-			return nil, nil, err
+		if rootConfigured {
+			environmentRoot, err := filepath.Abs(root)
+			if err != nil {
+				return nil, nil, fmt.Errorf("resolve MCX_ROOT %q: %w", root, err)
+			}
+			if filepath.Clean(environmentRoot) != rootOverride {
+				return nil, nil, fmt.Errorf("conflicting MCX_ROOT %q and --root %q", root, rootOverride)
+			}
 		}
+		root = rootOverride
+		rootConfigured = true
 	}
-	manager := NewManager(root, storeRoot)
-	manager.ConfineToRoot = rootOverride != ""
+	if root == "" {
+		root = string(os.PathSeparator)
+	}
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolve root %q: %w", root, err)
+	}
+	absoluteRoot = filepath.Clean(absoluteRoot)
+
+	// An empty or unset MCX_STORE selects the default store within the selected
+	// root. An explicitly absolute store is a host path and must already be
+	// within that root; it is never reinterpreted by stripping its leading /.
+	storeRoot := os.Getenv("MCX_STORE")
+	storeRoot, err = storeRootForRoot(absoluteRoot, storeRoot)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	manager := NewManager(absoluteRoot, storeRoot)
+	manager.ConfineToRoot = rootConfigured
 	return manager, remaining, nil
 }
 
 func storeRootForRoot(root, storeRoot string) (string, error) {
-	if storeRoot == "" {
-		storeRoot = string(os.PathSeparator) + "mcx"
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve root %q: %w", root, err)
 	}
-	root = filepath.Clean(root)
+	absoluteRoot = filepath.Clean(absoluteRoot)
 
+	if storeRoot == "" {
+		storeRoot = "mcx"
+	}
 	if filepath.IsAbs(storeRoot) {
 		storeRoot = filepath.Clean(storeRoot)
-		if pathWithinRoot(root, storeRoot) {
-			return storeRoot, nil
+		if !pathWithinRoot(absoluteRoot, storeRoot) {
+			return "", fmt.Errorf("absolute store path %q is outside root %q", storeRoot, absoluteRoot)
 		}
-
-		storeRoot = strings.TrimLeft(storeRoot, string(os.PathSeparator))
+		if storeRoot == absoluteRoot {
+			return "", fmt.Errorf("store and install root must be different directories")
+		}
+		return storeRoot, nil
 	}
 
-	joined := filepath.Join(root, storeRoot)
-	if !pathWithinRoot(root, joined) {
-		return "", fmt.Errorf("store path %q escapes root %q", storeRoot, root)
+	joined := filepath.Join(absoluteRoot, storeRoot)
+	if !pathWithinRoot(absoluteRoot, joined) {
+		return "", fmt.Errorf("store path %q escapes root %q", storeRoot, absoluteRoot)
 	}
-	return joined, nil
+	if filepath.Clean(joined) == absoluteRoot {
+		return "", fmt.Errorf("store and install root must be different directories")
+	}
+	return filepath.Clean(joined), nil
 }
 
 func parseRootFlags(arguments []string) ([]string, string, error) {
@@ -54,7 +88,9 @@ func parseRootFlags(arguments []string) ([]string, string, error) {
 	for argumentIndex := 0; argumentIndex < len(arguments); argumentIndex++ {
 		argument := arguments[argumentIndex]
 		if argument == "--" {
-			remaining = append(remaining, arguments[argumentIndex+1:]...)
+			// Keep the terminator so command parsing can distinguish options from
+			// package names which happen to begin with a dash.
+			remaining = append(remaining, arguments[argumentIndex:]...)
 			break
 		}
 
@@ -79,6 +115,10 @@ func parseRootFlags(arguments []string) ([]string, string, error) {
 		absoluteRoot, err := filepath.Abs(value)
 		if err != nil {
 			return nil, "", fmt.Errorf("resolve root %q: %w", value, err)
+		}
+		absoluteRoot = filepath.Clean(absoluteRoot)
+		if root != "" && root != absoluteRoot {
+			return nil, "", fmt.Errorf("conflicting root flags %q and %q", root, absoluteRoot)
 		}
 		root = absoluteRoot
 	}

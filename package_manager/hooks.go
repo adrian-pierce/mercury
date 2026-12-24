@@ -2,6 +2,7 @@ package main
 
 import (
 	"debug/elf"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,14 @@ import (
 )
 
 func runHook(script, label string, meta *Metadata, root string) error {
+	return runHookWithHandle(script, label, meta, root, nil)
+}
+
+func (manager *Manager) runHook(script, label string, meta *Metadata) error {
+	return runHookWithHandle(script, label, meta, manager.Root, manager.rootFS)
+}
+
+func runHookWithHandle(script, label string, meta *Metadata, root string, rootHandle *os.Root) error {
 	if strings.TrimSpace(script) == "" {
 		return nil
 	}
@@ -21,70 +30,75 @@ func runHook(script, label string, meta *Metadata, root string) error {
 	if err != nil {
 		return fmt.Errorf("resolve hook root %q: %w", root, err)
 	}
-	if err := os.MkdirAll(absoluteRoot, 0755); err != nil {
-		return fmt.Errorf("create hook root %q: %w", absoluteRoot, err)
+	if rootHandle == nil {
+		if err := os.MkdirAll(absoluteRoot, 0755); err != nil {
+			return fmt.Errorf("create hook root %q: %w", absoluteRoot, err)
+		}
 	}
 
 	if filepath.Clean(absoluteRoot) == string(os.PathSeparator) {
-		cmd := exec.Command("sh", "-e", "-c", script)
+		cmd := exec.Command("sh", "-e", "-c", "cd /\n"+script)
+		cmd.Dir = "/"
 		cmd.Env = hookEnvironment("/", label, meta)
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {
-			return fmt.Errorf("ERROR: '%s' script failed — %w", label, err)
+			return fmt.Errorf("%s script failed: %w", label, err)
 		}
 		return nil
 	}
 
-	if err := runAlternateRootHook(script, label, meta, absoluteRoot); err != nil {
-		return fmt.Errorf("ERROR: '%s' script failed — %w", label, err)
+	if err := runAlternateRootHook(script, label, meta, absoluteRoot, rootHandle); err != nil {
+		return fmt.Errorf("%s script failed: %w", label, err)
 	}
 	return nil
 }
 
+const defaultHookPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
 func hookEnvironment(root, label string, meta *Metadata) []string {
-	return append(os.Environ(),
-		"MCX_ROOT="+root,
-		"MCX_NAME="+meta.Name,
-		"MCX_VERSION="+meta.Version,
-		"MCX_RELEASE="+fmt.Sprintf("%d", meta.Release),
-		"MCX_FULL_NAME="+meta.FullName(),
-		"MCX_HOOK="+label,
-		"PWD="+root,
-	)
+	hookPath := os.Getenv("PATH")
+	if hookPath == "" {
+		hookPath = defaultHookPath
+	}
+	environment := []string{
+		"PATH=" + hookPath,
+		"LC_ALL=C",
+		"MCX_ROOT=" + root,
+		"MCX_NAME=" + meta.Name,
+		"MCX_VERSION=" + meta.Version,
+		"MCX_RELEASE=" + fmt.Sprintf("%d", meta.Release),
+		"MCX_FULL_NAME=" + meta.FullName(),
+		"MCX_HOOK=" + label,
+	}
+	if home := os.Getenv("HOME"); home != "" {
+		environment = append(environment, "HOME="+home)
+	}
+	return environment
 }
 
-func runAlternateRootHook(script, label string, meta *Metadata, root string) error {
-	if bwrap, err := exec.LookPath("bwrap"); err == nil {
-		return runBubblewrapHook(bwrap, script, label, meta, root)
-	}
-	return runChrootHook(script, label, meta, root)
-}
-
-// runChrootHook is a fallback for systems without bubblewrap. The target must
-// provide its own shell and runtime in that case.
-func runChrootHook(script, label string, meta *Metadata, root string) error {
-	shell := rootedPath(root, "/bin/sh")
-	info, err := os.Stat(shell)
-	if err != nil || info.Mode().Perm()&0111 == 0 {
-		return fmt.Errorf("alternate-root hooks need bubblewrap, or an executable /bin/sh in the target root")
-	}
-	if os.Geteuid() != 0 {
-		return fmt.Errorf("alternate-root hooks without bubblewrap require root privileges for chroot")
-	}
-	chroot, err := exec.LookPath("chroot")
+func runAlternateRootHook(script, label string, meta *Metadata, root string, rootHandle *os.Root) error {
+	bwrap, err := exec.LookPath("bwrap")
 	if err != nil {
-		return fmt.Errorf("find chroot: %w", err)
+		return fmt.Errorf("alternate-root hooks require bubblewrap; install bubblewrap and ensure bwrap is on PATH (the insecure chroot fallback is disabled): %w", err)
 	}
-
-	cmd := exec.Command(chroot, root, "/bin/sh", "-e", "-c", "cd /\n"+script)
-	cmd.Env = hookEnvironment("/", label, meta)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	return cmd.Run()
+	return runBubblewrapHook(bwrap, script, label, meta, root, rootHandle)
 }
 
-func runBubblewrapHook(bwrap, script, label string, meta *Metadata, root string) error {
+func runBubblewrapHook(bwrap, script, label string, meta *Metadata, root string, rootHandle *os.Root) (resultErr error) {
+	if rootHandle == nil {
+		opened, err := os.OpenRoot(root)
+		if err != nil {
+			return fmt.Errorf("open alternate hook root: %w", err)
+		}
+		rootHandle = opened
+		defer func() {
+			if err := opened.Close(); err != nil {
+				resultErr = errors.Join(resultErr, fmt.Errorf("close alternate hook root: %w", err))
+			}
+		}()
+	}
+
 	shell, err := inspectHostShell()
 	if err != nil {
 		return err
@@ -94,7 +108,11 @@ func runBubblewrapHook(bwrap, script, label string, meta *Metadata, root string)
 	if err != nil {
 		return fmt.Errorf("create temporary hook runtime: %w", err)
 	}
-	defer func() { _ = removePrivateTree(runtimeDir) }()
+	defer func() {
+		if err := removePrivateTree(runtimeDir); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("clean temporary hook runtime: %w", err))
+		}
+	}()
 	runtimeRoot := filepath.Join(runtimeDir, "runtime")
 	if err := os.Mkdir(runtimeRoot, 0755); err != nil {
 		return fmt.Errorf("create target hook runtime: %w", err)
@@ -106,37 +124,63 @@ func runBubblewrapHook(bwrap, script, label string, meta *Metadata, root string)
 	}
 
 	if shell.interpreter != "" {
-		linkPath := rootedPath(root, shell.interpreter)
-		if _, err := os.Lstat(linkPath); os.IsNotExist(err) {
-			if targetLoader := findTargetLoader(root, path.Base(shell.interpreter)); targetLoader != "" {
-				cleanup, err := temporarySymlink(root, shell.interpreter, targetLoader)
+		targetRoot := rootHandle
+		linkPath, err := hookRelativePath(shell.interpreter)
+		if err != nil {
+			return fmt.Errorf("inspect target ELF interpreter: %w", err)
+		}
+		if _, err := targetRoot.Lstat(linkPath); os.IsNotExist(err) {
+			if targetLoader := findTargetLoader(targetRoot, path.Base(shell.interpreter)); targetLoader != "" {
+				cleanup, err := temporarySymlink(targetRoot, shell.interpreter, targetLoader)
 				if err != nil {
 					return fmt.Errorf("prepare target ELF interpreter: %w", err)
 				}
-				defer cleanup()
+				defer func() {
+					if err := cleanup(); err != nil {
+						resultErr = errors.Join(resultErr, fmt.Errorf("clean target ELF interpreter: %w", err))
+					}
+				}()
 			}
 		} else if err != nil {
 			return fmt.Errorf("inspect target ELF interpreter: %w", err)
 		}
 	}
 
+	// Inherit the retained root directory as descriptor 3 and bind that
+	// descriptor, not a second resolution of the mutable root pathname.
+	rootDescriptor, err := rootHandle.Open(".")
+	if err != nil {
+		return fmt.Errorf("open retained alternate hook root: %w", err)
+	}
+	defer func() {
+		if err := rootDescriptor.Close(); err != nil {
+			resultErr = errors.Join(resultErr, fmt.Errorf("close retained alternate hook root: %w", err))
+		}
+	}()
+
 	args := []string{
-		"--bind", root, "/",
+		"--clearenv",
+		"--unshare-pid",
+		"--unshare-net",
+		"--unshare-ipc",
+		"--unshare-uts",
+		"--die-with-parent",
+		"--bind", "/proc/self/fd/3", "/",
 		"--dir", "/tmp",
 		"--dir", runtimeNamespace,
 		"--ro-bind", runtimeRoot, runtimeNamespace,
 		"--chdir", "/",
 	}
 	for _, variable := range [][2]string{
+		{"PATH", defaultHookPath},
+		{"HOME", "/"},
+		{"LC_ALL", "C"},
 		{"MCX_ROOT", "/"},
 		{"MCX_NAME", meta.Name},
 		{"MCX_VERSION", meta.Version},
 		{"MCX_RELEASE", fmt.Sprintf("%d", meta.Release)},
 		{"MCX_FULL_NAME", meta.FullName()},
 		{"MCX_HOOK", label},
-		{"PWD", "/"},
-		{"PATH", "/sbin:/usr/sbin:/bin:/usr/bin"},
-		{"LD_LIBRARY_PATH", strings.Join(libraryDirectories(""), ":")},
 	} {
 		args = append(args, "--setenv", variable[0], variable[1])
 	}
@@ -151,11 +195,12 @@ func runBubblewrapHook(bwrap, script, label string, meta *Metadata, root string)
 	} else {
 		command = append(command, runtime.shellPath)
 	}
-	command = append(command, "-e", "-c", script)
+	command = append(command, "-e", "-c", "cd /\n"+script)
 	args = append(args, "--")
 	args = append(args, command...)
 
 	cmd := exec.Command(bwrap, args...)
+	cmd.ExtraFiles = []*os.File{rootDescriptor}
 	cmd.Env = hookEnvironment("/", label, meta)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -214,10 +259,14 @@ func inspectHostShell() (hostShellRuntime, error) {
 	return hostShellRuntime{shellPath: shellPath}, nil
 }
 
-func findTargetLoader(root, name string) string {
+func findTargetLoader(root *os.Root, name string) string {
 	for _, directory := range libraryDirectories("") {
 		candidate := path.Join(directory, name)
-		info, err := os.Stat(rootedPath(root, candidate))
+		relative, err := hookRelativePath(candidate)
+		if err != nil {
+			continue
+		}
+		info, err := root.Stat(relative)
 		if err == nil && info.Mode().IsRegular() {
 			return candidate
 		}
@@ -266,44 +315,83 @@ func linuxLibraryTriplet(architecture string) string {
 	}
 }
 
-// temporarySymlink creates a relative link and removes only the link and
-// directories created for it. Existing target paths are never replaced.
-func temporarySymlink(root, linkName, targetName string) (func(), error) {
-	linkPath := rootedPath(root, linkName)
-	targetPath := rootedPath(root, targetName)
-	relativeTarget, err := filepath.Rel(filepath.Dir(linkPath), targetPath)
+func hookRelativePath(name string) (string, error) {
+	if !path.IsAbs(name) {
+		return "", fmt.Errorf("hook path %q is not absolute", name)
+	}
+	clean := path.Clean(name)
+	if clean == "/" {
+		return ".", nil
+	}
+	return strings.TrimPrefix(clean, "/"), nil
+}
+
+// temporarySymlink creates a relative link beneath root and removes only the
+// link and directories created for it. os.Root confines every write and
+// cleanup to the alternate root, including when parent components are links.
+func temporarySymlink(root *os.Root, linkName, targetName string) (func() error, error) {
+	linkPath, err := hookRelativePath(linkName)
+	if err != nil {
+		return nil, err
+	}
+	if linkPath == "." {
+		return nil, fmt.Errorf("hook symlink cannot replace the alternate root")
+	}
+	targetPath, err := hookRelativePath(targetName)
+	if err != nil {
+		return nil, err
+	}
+	relativeTarget, err := filepath.Rel(filepath.FromSlash(path.Dir(linkPath)), filepath.FromSlash(targetPath))
 	if err != nil {
 		return nil, err
 	}
 	relativeTarget = filepath.ToSlash(relativeTarget)
 
+	parent := path.Dir(linkPath)
 	var createdDirectories []string
-	for directory := filepath.Dir(linkPath); directory != root && pathWithinRoot(root, directory); directory = filepath.Dir(directory) {
-		if _, err := os.Lstat(directory); err == nil {
+	cleanupDirectories := func() error {
+		var errs []error
+		for _, directory := range createdDirectories {
+			if err := root.Remove(directory); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Errorf("remove temporary directory %q: %w", directory, err))
+			}
+		}
+		return errors.Join(errs...)
+	}
+
+	for directory := parent; directory != "."; directory = path.Dir(directory) {
+		info, err := root.Stat(directory)
+		if err == nil {
+			if !info.IsDir() {
+				return nil, fmt.Errorf("hook symlink parent %q is not a directory", directory)
+			}
 			break
-		} else if !os.IsNotExist(err) {
+		}
+		if !os.IsNotExist(err) {
 			return nil, err
 		}
 		createdDirectories = append(createdDirectories, directory)
 	}
-	cleanupDirectories := func() {
-		for _, directory := range createdDirectories {
-			_ = os.Remove(directory)
-		}
+	if err := root.MkdirAll(parent, 0755); err != nil {
+		return nil, errors.Join(err, cleanupDirectories())
 	}
-	if err := os.MkdirAll(filepath.Dir(linkPath), 0755); err != nil {
-		cleanupDirectories()
-		return nil, err
-	}
-	if err := os.Symlink(relativeTarget, linkPath); err != nil {
-		cleanupDirectories()
-		return nil, err
+	if err := root.Symlink(relativeTarget, linkPath); err != nil {
+		return nil, errors.Join(err, cleanupDirectories())
 	}
 
-	return func() {
-		if currentTarget, err := os.Readlink(linkPath); err == nil && currentTarget == relativeTarget {
-			_ = os.Remove(linkPath)
+	return func() error {
+		var errs []error
+		currentTarget, err := root.Readlink(linkPath)
+		if err == nil && currentTarget == relativeTarget {
+			if err := root.Remove(linkPath); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Errorf("remove temporary symlink %q: %w", linkPath, err))
+			}
+		} else if err != nil && !os.IsNotExist(err) {
+			errs = append(errs, fmt.Errorf("inspect temporary symlink %q: %w", linkPath, err))
 		}
-		cleanupDirectories()
+		if err := cleanupDirectories(); err != nil {
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	}, nil
 }

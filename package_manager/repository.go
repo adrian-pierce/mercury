@@ -23,7 +23,7 @@ type RepositoryPackage struct {
 }
 
 func (pkg RepositoryPackage) FullName() string {
-	return fmt.Sprintf("%s-%s-%d", pkg.Name, pkg.Version, pkg.Release)
+	return pkg.Name + "-" + escapeVersion(pkg.Version) + "-" + strconv.Itoa(pkg.Release)
 }
 
 func (pkg RepositoryPackage) AssetName() string {
@@ -36,6 +36,8 @@ type Repository struct {
 	CacheDir     string
 	Client       *http.Client
 	Connections  int
+
+	store *Store
 }
 
 func NewRepository(storeRoot string) *Repository {
@@ -53,4 +55,40 @@ func NewRepository(storeRoot string) *Repository {
 		Client:       &http.Client{Timeout: 30 * time.Minute},
 		Connections:  connections,
 	}
+}
+
+// withCacheRoot confines repository writes to the manager's opened store when
+// available. Standalone repositories retain their explicit cache-directory
+// behavior, with all descendants still confined to the opened cache root.
+func (repo *Repository) withCacheRoot(operation func(*os.Root) error) error {
+	if repo.store == nil {
+		if err := os.MkdirAll(repo.CacheDir, 0755); err != nil {
+			return err
+		}
+		root, err := os.OpenRoot(repo.CacheDir)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return operation(root)
+	}
+	return repo.store.withRoot(func(storeRoot *os.Root) error {
+		relative, err := filepath.Rel(repo.store.Root, repo.CacheDir)
+		if err != nil {
+			return err
+		}
+		relative = filepath.ToSlash(relative)
+		if relative == "." || relative == ".." || len(relative) >= 3 && relative[:3] == "../" || filepath.IsAbs(relative) {
+			return fmt.Errorf("cache %q is outside the store", repo.CacheDir)
+		}
+		if err := storeRoot.MkdirAll(relative, 0755); err != nil {
+			return err
+		}
+		root, err := storeRoot.OpenRoot(relative)
+		if err != nil {
+			return err
+		}
+		defer root.Close()
+		return operation(root)
+	})
 }

@@ -6,6 +6,9 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"unicode/utf8"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
@@ -26,8 +29,8 @@ type userInterface struct {
 	out         io.Writer
 	errOut      io.Writer
 	color       bool
-	errColor    bool
 	interactive bool
+	err         error
 }
 
 func newUserInterface(out, errOut io.Writer) *userInterface {
@@ -35,7 +38,6 @@ func newUserInterface(out, errOut io.Writer) *userInterface {
 		out:         out,
 		errOut:      errOut,
 		color:       writerSupportsColor(out),
-		errColor:    writerSupportsColor(errOut),
 		interactive: writerIsTerminal(out) && os.Getenv("TERM") != "dumb",
 	}
 }
@@ -45,8 +47,8 @@ func writerIsTerminal(writer io.Writer) bool {
 	if !ok {
 		return false
 	}
-	info, err := file.Stat()
-	return err == nil && info.Mode()&os.ModeCharDevice != 0
+	_, err := unix.IoctlGetTermios(int(file.Fd()), unix.TCGETS)
+	return err == nil
 }
 
 func writerSupportsColor(writer io.Writer) bool {
@@ -65,6 +67,30 @@ func colorize(enabled bool, color, value string) string {
 
 func (ui *userInterface) paint(color, value string) string {
 	return colorize(ui != nil && ui.color, color, value)
+}
+
+func (ui *userInterface) recordError(err error) {
+	if ui != nil && err != nil && ui.err == nil {
+		ui.err = err
+	}
+}
+
+// Err returns the first output error encountered by the UI. Existing rendering
+// call sites remain unchanged, while the command runner can still fail.
+func (ui *userInterface) Err() error {
+	if ui == nil {
+		return nil
+	}
+	return ui.err
+}
+
+// writeDiagnostic emits one consistent top-level diagnostic. Continuation
+// lines are indented so joined and multi-line errors remain easy to scan.
+func writeDiagnostic(writer io.Writer, program, severity, color, message string) error {
+	label := colorize(writerSupportsColor(writer), ansiBold+color, severity+":")
+	message = strings.ReplaceAll(message, "\n", "\n  ")
+	_, err := fmt.Fprintf(writer, "%s: %s %s\n", program, label, message)
+	return err
 }
 
 type statusLine struct {
@@ -90,43 +116,58 @@ func (line *statusLine) Finish(color, action, name, detail string) {
 	}
 	ui := line.ui
 	if ui.interactive {
-		fmt.Fprint(ui.out, "\r\x1b[2K")
+		_, err := fmt.Fprint(ui.out, "\r\x1b[2K")
+		ui.recordError(err)
 	}
 	ui.writePackageStatus(color, action, name, detail)
-	fmt.Fprintln(ui.out)
+	_, err := fmt.Fprintln(ui.out)
+	ui.recordError(err)
 	line.active = false
 }
 
-// Close terminates an unfinished interactive line before an error is printed.
+// Close clears an unfinished interactive line before an error is printed.
 // Non-interactive output never printed the active state, so it needs no cleanup.
 func (line *statusLine) Close() {
 	if line == nil || !line.active {
 		return
 	}
 	if line.ui.interactive {
-		fmt.Fprintln(line.ui.out)
+		_, err := fmt.Fprint(line.ui.out, "\r\x1b[2K")
+		line.ui.recordError(err)
 	}
 	line.active = false
 }
 
 func (ui *userInterface) writePackageStatus(color, action, name, detail string) {
-	fmt.Fprintf(ui.out, "%s %s %s%s",
+	if ui == nil || ui.out == nil {
+		return
+	}
+	_, err := fmt.Fprintf(ui.out, "%s %s %s%s",
 		ui.paint(color, statusMark),
 		ui.paint(color, action),
 		ui.paint(ansiBold, name),
-		detail,
+		ui.paint(ansiDim, detail),
 	)
+	ui.recordError(err)
+}
+
+func (ui *userInterface) writeStatus(color, message string) {
+	if ui == nil || ui.out == nil {
+		return
+	}
+	_, err := fmt.Fprintf(ui.out, "%s %s\n", ui.paint(color, statusMark), message)
+	ui.recordError(err)
 }
 
 func (ui *userInterface) warn(format string, arguments ...any) {
 	if ui == nil || ui.errOut == nil {
 		return
 	}
-	prefix := colorize(ui.errColor, ansiBold+ansiYellow, "[mcx WARN]:")
-	fmt.Fprintf(ui.errOut, "%s %s\n", prefix, fmt.Sprintf(format, arguments...))
+	err := writeDiagnostic(ui.errOut, "mcx", "warning", ansiYellow, fmt.Sprintf(format, arguments...))
+	ui.recordError(err)
 }
 
-func writePackageInfo(writer io.Writer, meta *Metadata) {
+func writePackageInfo(writer io.Writer, meta *Metadata) error {
 	color := writerSupportsColor(writer)
 	for _, field := range []struct {
 		label string
@@ -139,29 +180,63 @@ func writePackageInfo(writer io.Writer, meta *Metadata) {
 		{label: "Dependencies", value: stringListOrNone(meta.Dependencies)},
 		{label: "Conflicts", value: stringListOrNone(meta.Conflicts)},
 	} {
-		label := fmt.Sprintf("%-13s", field.label)
-		fmt.Fprintf(writer, "%s : %s\n", colorize(color, ansiBold, label), field.value)
+		label := fmt.Sprintf("%-13s", field.label+":")
+		if _, err := fmt.Fprintf(writer, "%s %s\n", colorize(color, ansiBold, label), field.value); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func writeRepositoryPackages(writer io.Writer, packages []RepositoryPackage) {
+func writeRepositoryPackages(writer io.Writer, packages []RepositoryPackage) error {
 	color := writerSupportsColor(writer)
+	names := make([]string, len(packages))
+	for index, pkg := range packages {
+		names[index] = pkg.Name
+	}
+	width := packageNameWidth(names)
 	for _, pkg := range packages {
-		name := colorize(color, ansiBold, pkg.Name)
+		name := paddedPackageName(pkg.Name, width, color)
 		version := colorize(color, ansiMagenta, pkg.Version)
 		release := colorize(color, ansiDim, strconv.Itoa(pkg.Release))
-		fmt.Fprintf(writer, "%s %s-%s\n", name, version, release)
+		if _, err := fmt.Fprintf(writer, "%s %s-%s\n", name, version, release); err != nil {
+			return err
+		}
 	}
+	return nil
 }
 
-func writeInstalledPackages(writer io.Writer, records []*InstalledRecord) {
+func writeInstalledPackages(writer io.Writer, records []*InstalledRecord) error {
 	color := writerSupportsColor(writer)
+	names := make([]string, len(records))
+	for index, record := range records {
+		names[index] = record.Name
+	}
+	width := packageNameWidth(names)
 	for _, record := range records {
-		name := colorize(color, ansiBold, record.Name)
+		name := paddedPackageName(record.Name, width, color)
 		version := colorize(color, ansiMagenta, record.Version)
 		release := colorize(color, ansiDim, strconv.Itoa(record.Release))
-		fmt.Fprintf(writer, "%s %s-%s\n", name, version, release)
+		if _, err := fmt.Fprintf(writer, "%s %s-%s\n", name, version, release); err != nil {
+			return err
+		}
 	}
+	return nil
+}
+
+func packageNameWidth(names []string) int {
+	width := 0
+	for _, name := range names {
+		if nameWidth := utf8.RuneCountInString(name); nameWidth > width {
+			width = nameWidth
+		}
+	}
+	return width
+}
+
+func paddedPackageName(name string, width int, color bool) string {
+	padding := strings.Repeat(" ", width-utf8.RuneCountInString(name))
+	return colorize(color, ansiBold, name) + padding
 }
 
 func valueOrNone(value string) string {
