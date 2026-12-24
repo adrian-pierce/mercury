@@ -1,5 +1,5 @@
 #!/bin/sh
-# linux.sh
+# linux-firmware.sh
 set -euo pipefail
 
 cd "$SRCDIR"

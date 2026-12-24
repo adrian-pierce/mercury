@@ -1,5 +1,5 @@
 #!/bin/sh
-# linux.sh
+# gawk.sh
 set -euo pipefail
 
 cd "$SRCDIR"
