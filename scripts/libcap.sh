@@ -13,8 +13,13 @@ sed -i '/install -m.*STA/d' libcap/Makefile
 make prefix=/usr lib=lib sbindir=bin GOLANG=no RAISE_SETFCAP=no -j"$(nproc)"
 make prefix=/usr lib=lib sbindir=bin GOLANG=no RAISE_SETFCAP=no DESTDIR="$PKGDIR" install
 
-rm -f "$PKGDIR"/lib/security/pam_cap.so
-rmdir "$PKGDIR/lib/security" "$PKGDIR/lib" 2>/dev/null || true
+rm -f "$PKGDIR"/usr/lib/security/pam_cap.so
+rmdir "$PKGDIR/usr/lib/security" 2>/dev/null || true
+
+find "$PKGDIR/usr/share/man" -type f -regex '.*\.[1-9][a-z]*$' -exec gzip -9n {} +
+if [ -d "$PKGDIR/usr/share/info" ]; then
+    find "$PKGDIR/usr/share/info" -type f -name '*.info' -exec gzip -9n {} +
+fi
 
 cat > "$PKGDIR/metadata.toml" <<'EOF'
 name = "libcap"

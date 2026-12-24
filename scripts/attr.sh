@@ -16,6 +16,11 @@ CFLAGS="-O2" ./configure \
 make -j"$(nproc)"
 make DESTDIR="$PKGDIR" install
 
+find "$PKGDIR/usr/share/man" -type f -regex '.*\.[1-9][a-z]*$' -exec gzip -9n {} +
+if [ -d "$PKGDIR/usr/share/info" ]; then
+    find "$PKGDIR/usr/share/info" -type f -name '*.info' -exec gzip -9n {} +
+fi
+
 cat > "$PKGDIR/metadata.toml" <<'EOF'
 name = "attr"
 version = "2.6.0"

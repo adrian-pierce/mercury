@@ -19,7 +19,7 @@ cat > "$PKGDIR/metadata.toml" <<'EOF'
 name = "busybox-mkinitcpio"
 version = "1.36.1"
 release = 1
-description = "Busybox for mkinicpio"
+description = "Busybox for mkinitcpio"
 license = "GPL-2.0-only"
 dependencies = ["glibc"]
 conflicts = []

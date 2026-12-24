@@ -34,7 +34,7 @@ name = "selinux"
 version = "3.12.1"
 release = 1
 description = "SELinux userspace runtime (includes libsepol)"
-license = "LGPL-2.1-or-later AND Public Domain"
+license = "LGPL-2.1-or-later AND LicenseRef-Public-Domain"
 dependencies = ["glibc", "pcre2"]
 conflicts = []
 EOF

@@ -14,8 +14,10 @@ cd "build"
 
 CFLAGS="-O2" CXXFLAGS="-O2" ../configure \
     --prefix=/usr \
-    --disable-werror \
     --disable-nscd \
+    --disable-werror \
+    --enable-bind-now \
+    --disable-profile \
     --enable-kernel=5.10 \
     --enable-stack-protector=strong \
     libc_cv_slibdir=/usr/lib
@@ -28,7 +30,7 @@ name = "glibc"
 version = "2.44"
 release = 1
 description = "The GNU C Library"
-license = "GPL-2.0-or-later LGPL-2.1-or-later"
+license = "GPL-2.0-or-later AND LGPL-2.1-or-later"
 dependencies = []
 conflicts = []
 

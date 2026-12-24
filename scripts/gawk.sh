@@ -11,10 +11,15 @@ cd "gawk-5.4.2"
 
 CFLAGS="-O2" ./configure \
     --prefix=/usr \
+    --disable-pma \
+    --disable-mpfr \
     --disable-static
 
 make -j"$(nproc)"
 make DESTDIR="$PKGDIR" install
+
+find "$PKGDIR/usr/share/man" -type f -regex '.*\.[1-9][a-z]*$' -exec gzip -9n {} +
+find "$PKGDIR/usr/share/info" -type f -name '*.info' -exec gzip -9n {} +
 
 cat > "$PKGDIR/metadata.toml" <<'EOF'
 name = "gawk"

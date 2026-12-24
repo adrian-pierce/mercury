@@ -9,10 +9,10 @@ echo "0d5cd86965f869a26cf64f4b71be7b96f90a3ba8b3d74e27e8e9d9d5550f31ba  bash-5.3
 tar --no-same-owner -xf bash-5.3.tar.gz
 cd "bash-5.3"
 
-gpg --recv-keys 7C0135FB088AAF6C66C650B9BB5869F064EA74AB
 gpg --keyserver keyserver.ubuntu.com --recv-keys 7C0135FB088AAF6C66C650B9BB5869F064EA74AB
 
 # Fetching and applying patches
+# Bash 5.3 has 20 patches as of 24-12-26 (DD-MM-YY)
 for i in $(seq -w 1 20); do
     p="bash53-0${i}"
     curl -LfsS -O "https://ftp.gnu.org/gnu/bash/bash-5.3-patches/${p}"
@@ -21,8 +21,7 @@ for i in $(seq -w 1 20); do
     patch -p0 < "${p}" || { echo "PATCH FAILED: ${p}"; exit 1; }
 done
 
-CFLAGS="-O2" \
-./configure \
+CFLAGS="-O2" ./configure \
     --prefix=/usr \
     --with-curses \
     --without-bash-malloc \
@@ -31,6 +30,9 @@ CFLAGS="-O2" \
 make -j"$(nproc)"
 make DESTDIR="$PKGDIR" install
 ln -sf bash "$PKGDIR/usr/bin/sh"
+
+find "$PKGDIR/usr/share/man" -type f -regex '.*\.[1-9][a-z]*$' -exec gzip -9n {} +
+find "$PKGDIR/usr/share/info" -type f -name '*.info' -exec gzip -9n {} +
 
 cat > "$PKGDIR/metadata.toml" <<'EOF'
 name = "bash"

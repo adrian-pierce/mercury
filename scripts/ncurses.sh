@@ -11,19 +11,19 @@ cd "ncurses-6.6"
 
 CFLAGS="-O2" ./configure \
     --prefix=/usr \
-    --mandir=/usr/share/man \
     --with-shared \
     --with-normal \
-    --without-debug \
     --without-ada \
-    --with-cxx-binding \
-    --with-cxx-shared \
     --enable-widec \
+    --without-debug \
     --enable-pc-files \
-    --with-pkg-config-libdir=/usr/lib/pkgconfig \
-    --enable-ext-colors \
+    --with-cxx-shared \
+    --with-cxx-binding \
     --enable-ext-mouse \
-    --with-versioned-syms
+    --enable-ext-colors \
+    --with-versioned-syms \
+    --mandir=/usr/share/man \
+    --with-pkg-config-libdir=/usr/lib/pkgconfig
 
 make -j"$(nproc)"
 make DESTDIR="$PKGDIR" install
@@ -37,6 +37,11 @@ done
 rm -f "$PKGDIR/usr/lib/libcurses.so"
 printf 'INPUT(-lncursesw)\n' > "$PKGDIR/usr/lib/libcurses.so"
 ln -sf libncursesw.a "$PKGDIR/usr/lib/libcurses.a"
+
+find "$PKGDIR/usr/share/man" -type f -regex '.*\.[1-9][a-z]*$' -exec gzip -9n {} +
+if [ -d "$PKGDIR/usr/share/info" ]; then
+    find "$PKGDIR/usr/share/info" -type f -name '*.info' -exec gzip -9n {} +
+fi
 
 cat > "$PKGDIR/metadata.toml" <<'EOF'
 name = "ncurses"
