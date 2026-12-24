@@ -29,7 +29,7 @@ version = "7.3.10"
 release = 1
 description = "The Linux kernel image and modules"
 license = "GPL-2.0-only"
-dependencies = ["linux-firmware", "kmod", "mkinitcpio"]
+dependencies = ["filesystem", "linux-firmware", "kmod", "mkinitcpio"]
 conflicts = []
 
 post-install = """

@@ -31,7 +31,7 @@ version = "2.44"
 release = 1
 description = "The GNU C Library"
 license = "GPL-2.0-or-later AND LGPL-2.1-or-later"
-dependencies = []
+dependencies = ["filesystem"]
 conflicts = []
 
 post-install = """
